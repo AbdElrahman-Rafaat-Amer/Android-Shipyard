@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Release builder</title>
+<style>
+:root{--bg:#f5f6f3;--ink:#17201d;--mute:#66726d;--line:#d6dcd8;--field:#fff;--accent:#0e6b5c;--accent-ink:#fff;--bad:#b3261e;--ok:#0e6b5c}
+@media (prefers-color-scheme:dark){:root{--bg:#121715;--ink:#e8eeeb;--mute:#93a09a;--line:#2d3833;--field:#1a211e;--accent:#3fb8a2;--accent-ink:#06201b;--bad:#ff8a80;--ok:#3fb8a2}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:520px;margin:0 auto;padding:48px 20px 64px}
+h1{font-size:2rem;line-height:1.15;margin:0 0 8px;font-weight:700;letter-spacing:-.02em}
+.sub{color:var(--mute);margin:0 0 32px;max-width:44ch}
+label{display:block;font-weight:600;margin:20px 0 6px}
+input,select,button{font:inherit;color:inherit}
+input[type=text],input[type=password],select{width:100%;height:44px;padding:0 12px;background:var(--field);border:1px solid var(--line);border-radius:6px}
+input[type=checkbox]{margin-right:8px}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.hint{color:var(--mute);font-size:.875rem;margin:6px 0 0}
+.row{display:flex;gap:12px}.row>*{flex:1}
+button{height:48px;padding:0 20px;border:0;border-radius:6px;background:var(--accent);color:var(--accent-ink);font-weight:650;cursor:pointer}
+button:disabled{opacity:.5;cursor:not-allowed}
+button.ghost{background:none;color:var(--ink);border:1px solid var(--line);height:36px;font-weight:500;padding:0 12px}
+#go{width:100%;margin-top:28px}
+details{margin:0 0 8px;border-bottom:1px solid var(--line);padding-bottom:12px}
+summary{cursor:pointer;font-weight:600;padding:8px 0}
+#status{margin-top:20px;min-height:1.5em}
+#status.bad{color:var(--bad)}#status.ok{color:var(--ok)}
+#status a{color:inherit;font-weight:600}
+.foot{margin-top:40px;color:var(--mute);font-size:.875rem;border-top:1px solid var(--line);padding-top:16px}
+</style>
+</head>
+<body>
+<main>
+<h1>Release builder</h1>
+<p class="sub">Pick an app and a branch. The signed APK and AAB appear under Artifacts when the run finishes.</p>
+
+<details id="settings" open>
+<summary>Connection</summary>
+<label for="token">GitHub token</label>
+<input id="token" type="password" autocomplete="off" placeholder="github_pat_...">
+<p class="hint">Fine-grained token with all repositories and these permissions: Actions (read and write), Contents (read), Metadata (read).</p>
+<label for="builder">Builder repo</label>
+<input id="builder" type="text" placeholder="owner/your-builder-repo" autocomplete="off">
+<div class="row">
+<div><label for="wf">Workflow file</label><input id="wf" type="text" value="android-release.yml"></div>
+<div><label for="ref">Builder branch</label><input id="ref" type="text" value="main"></div>
+</div>
+<label><input id="remember" type="checkbox">Remember the token on this device</label>
+<button class="ghost" id="load" type="button">Load my repos</button>
+</details>
+
+<label for="filter">Repo</label>
+<input id="filter" type="text" placeholder="Filter by name" autocomplete="off">
+<select id="repo" size="1" style="margin-top:8px" disabled><option>Load your repos first</option></select>
+
+<div class="row">
+<div><label for="branch">Branch</label><select id="branch" disabled></select></div>
+<div><label for="module">Module</label><input id="module" type="text" value="app"></div>
+</div>
+
+<button id="go" type="button" disabled>Start build</button>
+<div id="status" role="status" aria-live="polite"></div>
+
+<p class="foot">The token stays in this browser and is only sent to api.github.com. Anyone who opens this file on your computer can use a remembered token, so leave the box unchecked on shared machines.</p>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const API = 'https://api.github.com';
+let repos = [];
+
+const store = {
+  get(k){ try { return localStorage.getItem(k) } catch { return null } },
+  set(k,v){ try { localStorage.setItem(k,v) } catch {} },
+  del(k){ try { localStorage.removeItem(k) } catch {} }
+};
+
+function say(msg, kind){ const s=$('status'); s.className=kind||''; s.textContent=msg; }
+
+async function gh(url, opts={}){
+  const r = await fetch(url.startsWith('http') ? url : API+url, {
+    ...opts,
+    headers: {
+      'Accept':'application/vnd.github+json',
+      'Authorization':'Bearer '+$('token').value.trim(),
+      'X-GitHub-Api-Version':'2022-11-28',
+      ...(opts.headers||{})
+    }
+  });
+  if(!r.ok){
+    let m=''; try{ m=(await r.json()).message }catch{}
+    throw new Error(r.status+' '+(m||r.statusText));
+  }
+  return r;
+}
+
+async function all(path){
+  let out=[], url=API+path;
+  while(url){
+    const r = await gh(url);
+    out = out.concat(await r.json());
+    const m = (r.headers.get('Link')||'').match(/<([^>]+)>;\s*rel="next"/);
+    url = m ? m[1] : null;
+  }
+  return out;
+}
+
+function renderRepos(){
+  const q = $('filter').value.trim().toLowerCase();
+  const builder = $('builder').value.trim().toLowerCase();
+  const list = repos.filter(r => r.full_name.toLowerCase() !== builder && r.name.toLowerCase().includes(q));
+  const sel = $('repo');
+  sel.innerHTML = '';
+  list.forEach(r => {
+    const o = document.createElement('option');
+    o.value = r.full_name;
+    o.textContent = r.name + (r.private ? ' (private)' : '');
+    sel.appendChild(o);
+  });
+  sel.disabled = !list.length;
+  if(!list.length){ sel.innerHTML = '<option>No repos match</option>'; }
+  sel.onchange = loadBranches;
+  loadBranches();
+}
+
+async function loadBranches(){
+  const full = $('repo').value, b = $('branch');
+  b.innerHTML=''; b.disabled=true; $('go').disabled=true;
+  if(!full || !full.includes('/')) return;
+  try{
+    const branches = await all(`/repos/${full}/branches?per_page=100`);
+    const def = (repos.find(r=>r.full_name===full)||{}).default_branch;
+    branches.forEach(x => {
+      const o=document.createElement('option'); o.value=o.textContent=x.name;
+      if(x.name===def) o.selected=true;
+      b.appendChild(o);
+    });
+    b.disabled=false; $('go').disabled=!branches.length;
+  }catch(e){ say('Could not load branches: '+e.message,'bad'); }
+}
+
+async function loadRepos(){
+  if(!$('token').value.trim()){ say('Paste your GitHub token first.','bad'); return; }
+  if(!$('builder').value.includes('/')){ say('Enter the builder repo as owner/name.','bad'); return; }
+  say('Loading repos...');
+  try{
+    repos = await all('/user/repos?affiliation=owner&per_page=100&sort=full_name');
+    renderRepos();
+    say(repos.length+' repos loaded.','ok');
+    $('settings').open = false;
+    saveSettings();
+  }catch(e){ say('Could not load repos: '+e.message+'. Check the token and its permissions.','bad'); }
+}
+
+function saveSettings(){
+  ['builder','wf','ref','module'].forEach(k => store.set('rb_'+k, $(k).value));
+  if($('remember').checked){ store.set('rb_token', $('token').value.trim()); store.set('rb_remember','1'); }
+  else { store.del('rb_token'); store.del('rb_remember'); }
+}
+
+async function start(){
+  const full=$('repo').value, branch=$('branch').value, module=$('module').value.trim()||'app';
+  const builder=$('builder').value.trim(), wf=$('wf').value.trim(), ref=$('ref').value.trim()||'main';
+  $('go').disabled=true; say('Starting build...');
+  try{
+    await gh(`/repos/${builder}/actions/workflows/${wf}/dispatches`, {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ ref, inputs:{ repository: full, branch, module } })
+    });
+    const s=$('status'); s.className='ok'; s.textContent='Build started for '+full+' @ '+branch+'. ';
+    const a=document.createElement('a'); a.href=`https://github.com/${builder}/actions`; a.target='_blank'; a.rel='noopener'; a.textContent='Open Actions';
+    s.appendChild(a);
+  }catch(e){ say('Could not start the build: '+e.message,'bad'); }
+  $('go').disabled=false;
+}
+
+$('load').onclick = loadRepos;
+$('filter').oninput = renderRepos;
+$('go').onclick = start;
+
+['builder','wf','ref','module'].forEach(k => { const v=store.get('rb_'+k); if(v) $(k).value=v; });
+if(store.get('rb_remember')){
+  $('remember').checked = true;
+  $('token').value = store.get('rb_token') || '';
+  if($('token').value) loadRepos();
+}
+</script>
+</body>
+</html>
