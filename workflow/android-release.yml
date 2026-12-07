@@ -1,0 +1,150 @@
+name: Android Release Build
+
+run-name: "${{ inputs.repository }} @ ${{ inputs.branch }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: "Repo to build (owner/name). The launcher page fills this in."
+        type: string
+        required: true
+        default: "AbdElrahman-Rafaat-Amer/Memento"
+      branch:
+        description: "Branch to build"
+        required: true
+        default: "main"
+      module:
+        description: "Android app module name"
+        required: true
+        default: "app"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      MODULE: ${{ inputs.module }}
+    steps:
+      # Colorized-Note -> COLORIZED_NOTE, so the secret is COLORIZED_NOTE_BUNDLE
+      - name: Work out secret name from repo name
+        id: names
+        env:
+          REPO: ${{ inputs.repository }}
+        run: |
+          NAME=$(echo "${REPO#*/}" | tr 'a-z' 'A-Z' | tr -c 'A-Z0-9\n' '_')
+          echo "repo=${REPO}" >> "$GITHUB_OUTPUT"
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "bundle=${NAME}_BUNDLE" >> "$GITHUB_OUTPUT"
+          echo "Using secret: ${NAME}_BUNDLE"
+
+      - name: Checkout selected repo and branch
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.names.outputs.repo }}
+          ref: ${{ inputs.branch }}
+          # REPO_TOKEN is only needed for private repos.
+          token: ${{ secrets.REPO_TOKEN || github.token }}
+
+      - name: Inject private files (keystore, google-services.json, ads_ids.xml...)
+        env:
+          BUNDLE: ${{ secrets[steps.names.outputs.bundle] }}
+        run: |
+          if [ -z "$BUNDLE" ]; then
+            echo "::error::Secret ${{ steps.names.outputs.bundle }} is missing in the builder repo"
+            exit 1
+          fi
+          echo "$BUNDLE" | base64 -d | tar xz -C .
+          test -f _signing/release.jks || { echo "::error::_signing/release.jks not found in bundle"; exit 1; }
+          test -f _signing/signing.env || { echo "::error::_signing/signing.env not found in bundle"; exit 1; }
+
+      # For projects whose build.gradle reads signing data from environment
+      # variables (System.getenv). Every variable in signing.env is exported.
+      - name: Export signing variables for Gradle
+        run: |
+          echo "KEYSTORE_FILE_PATH=$GITHUB_WORKSPACE/_signing/release.jks" >> "$GITHUB_ENV"
+          set -a; . _signing/signing.env; set +a
+          for name in $(sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' _signing/signing.env); do
+            value="${!name}"
+            [ -n "$value" ] && echo "::add-mask::$value"
+            echo "$name=$value" >> "$GITHUB_ENV"
+          done
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle (with cache)
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build release APK and AAB (unsigned)
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :$MODULE:assembleRelease :$MODULE:bundleRelease --stacktrace
+
+      - name: Sign APK and AAB
+        id: sign
+        env:
+          REPO: ${{ steps.names.outputs.repo }}
+        run: |
+          set -a; . _signing/signing.env; set +a
+          # accept either naming style in signing.env
+          export KS_PASS="${KS_PASS:-$KEYSTORE_PASSWORD}"
+          export KEY_PASS="${KEY_PASS:-$KEY_PASSWORD}"
+          echo "::add-mask::$KS_PASS"
+          echo "::add-mask::$KEY_PASS"
+          echo "::add-mask::$KEY_ALIAS"
+
+          mkdir -p out
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          APK=$(find "$MODULE/build/outputs/apk/release" -name "*.apk" | head -1)
+          AAB=$(find "$MODULE/build/outputs/bundle/release" -name "*.aab" | head -1)
+
+          # APK: if the project did not sign it, align then sign
+          if [[ "$APK" == *unsigned* ]]; then
+            "$BT/zipalign" -p -f 4 "$APK" aligned.apk
+            "$BT/apksigner" sign \
+              --ks _signing/release.jks \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass env:KS_PASS \
+              --key-pass env:KEY_PASS \
+              --out out/app-release.apk aligned.apk
+          else
+            echo "APK was already signed by the project's own signingConfig"
+            cp "$APK" out/app-release.apk
+          fi
+
+          # AAB: if the project did not sign it, sign with jarsigner
+          cp "$AAB" out/app-release.aab
+          if jarsigner -verify out/app-release.aab 2>&1 | grep -q "jar is unsigned"; then
+            jarsigner -sigalg SHA256withRSA -digestalg SHA-256 \
+              -keystore _signing/release.jks \
+              -storepass:env KS_PASS -keypass:env KEY_PASS \
+              out/app-release.aab "$KEY_ALIAS"
+          else
+            echo "AAB was already signed by the project's own signingConfig"
+          fi
+
+          # Name the files: Repo-VersionName-VersionCode-release
+          INFO=$("$BT/aapt2" dump badging "$APK" | grep "^package:")
+          VERSION_CODE=$(echo "$INFO" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")
+          VERSION_NAME=$(echo "$INFO" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
+          REPO_NAME="${REPO#*/}"
+          LABEL=$(echo "${REPO_NAME}-${VERSION_NAME:-unknown}-${VERSION_CODE:-0}-release" | sed 's/[^A-Za-z0-9._-]/_/g')
+          echo "Output name: $LABEL"
+
+          mv out/app-release.apk "out/$LABEL.apk"
+          mv out/app-release.aab "out/$LABEL.aab"
+          echo "label=$LABEL" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.sign.outputs.label }}
+          path: out/
+          retention-days: 14
+
+      - name: Remove private files
+        if: always()
+        run: rm -rf _signing
