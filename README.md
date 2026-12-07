@@ -143,6 +143,13 @@ Memento-1.2-5-release/
 └── Memento-1.2-5-release.aab   # signed, for Google Play
 ```
 
+## Screenshots
+
+![Shipyard: Connect the Release Builder to GitHub using a Personal Access Token and configure the builder repository and workflow.](docs/release-builder-connection.png)
+![Shipyard: Load your GitHub repositories and select the target repository, branch, and Gradle module for the release build.](docs/release-builder-selection.png)
+![Shipyard: Select the specific Android project within the chosen repository before triggering the release build.](docs/release-builder-project-selection.png)
+
+
 ## Design decisions
 
 - **Why a separate web page?** GitHub's *Run workflow* form only supports dropdowns with options written in the workflow file. A page that reads the GitHub API gives live repo and branch lists with no maintenance.
